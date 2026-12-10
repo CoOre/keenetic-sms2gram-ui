@@ -1,0 +1,103 @@
+#!/opt/bin/sh
+PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+unset LD_LIBRARY_PATH
+umask 077
+base=/opt/libexec/sms2gram-ui/reboot
+. "$base/policy.sh"
+state=/tmp/sms-reboot-watch
+fresh() {
+    case "$1" in ''|*[!0-9]*) return 1;; esac
+    now=$(date +%s) || return 1
+    [ "$1" -le "$now" ] && [ "$((now-$1))" -le 600 ]
+}
+record() {
+    /bin/ndmc -c "interface $iface tty send AT+CRSM=178,28476,$1,4,176" |
+    awk '/[+]CRSM: *144, *0/ {ok=1; sub(/^.*[+]CRSM: *144, *0,?/, "")}
+         ok {line=toupper($0); gsub(/[[:space:]",]/,"",line)
+             if (length(line)==352 && line !~ /[^0-9A-F]/) {print line; found=1;exit}}
+         END {if(!found) exit 1}'
+}
+decode_time() {
+    raw=$1
+    parsed=$(printf '%s\n' "$raw" | awk -v sender="$sender" -v trigger="$trigger" -f "$base/pdu.awk") || return 1
+    [ -n "$parsed" ] || return 0
+    set -- $parsed
+    wall=$(date -u -d "$1 $2" +%s) || return 1
+    echo "$((wall-$3))"
+}
+event_time() {
+    id=$1; display=$2
+    case "$id" in
+        sim-*) slot=${id#sim-}; case "$slot" in ''|*[!0-9]*) return 1;; esac
+               raw=$(record "$slot") || return 1
+               ts=$(decode_time "$raw") || return 1
+               [ -n "$ts" ] && [ "$(date -d "@$ts" '+%a %b %e %T %Y')" = "$display" ] || return 1
+               ;;
+        nv-*) ts=$(date -D '%a %b %e %T %Y' -d "$display" +%s) || return 1;;
+        *) return 1;;
+    esac
+    fresh "$ts" && printf '%s\n' "$ts"
+}
+inbox() {
+    curl -fsS --max-time 8 -H 'Content-Type: application/json' \
+        --data-binary "$(jq -nc --arg i "$iface" '{sms:{list:{interface:$i}}}')" http://127.0.0.1:79/rci/ |
+    jq -ce '.sms.list | select((."messages-count"|type)=="number" and
+      (."sim-total-slots"|type)=="number" and
+      ((.messages // {})|type)=="object" and (."messages-count" == ((.messages // {})|length)))'
+}
+visible() {
+    # Compare complete event identity, including timestamp, in the NDMS inbox.
+    shown=$(date -d "@$2" '+%a %b %e %T %Y') || return 2
+    printf '%s\n' "$1" | jq -e --arg stamp "$shown" --arg digits "$sender" --arg name "$trigger" '
+        any((.messages // {})[]; (.from == ("+"+$digits) or .from == $digits) and
+        .text == $name and .parts == 1 and ."total-parts" == 1 and .timestamp == $stamp)
+    ' >/dev/null
+}
+candidate() {
+    snapshot=$(inbox) || return 1
+    slots=$(printf '%s\n' "$snapshot" | jq -r '."sim-total-slots"') || return 1
+    case "$slots" in ''|*[!0-9]*) return 1;; esac
+    [ "$slots" -ge 1 ] && [ "$slots" -le 255 ] || return 1
+    latest=0; i=1
+    while [ "$i" -le "$slots" ]; do
+        raw=$(record "$i") || return 1
+        for sender in $(printf '%s' "$senders" | tr ',' ' '); do
+            stamp=$(decode_time "$raw") || return 1
+            if [ -n "$stamp" ] && fresh "$stamp"; then
+                visible "$snapshot" "$stamp"; seen=$?
+                case "$seen" in 0) :;; 1) if [ "$stamp" -gt "$latest" ]; then latest=$stamp; owner=$sender; fi;; *) return 1;; esac
+            fi
+        done
+        i=$((i+1))
+    done
+    [ "$latest" -eq 0 ] || echo "$latest-$owner"
+    return 0
+}
+cycle_modem() { /bin/ndmc -c "interface $iface usb power-cycle 1000"; }
+step() {
+    load_policy || { previous=; return; }
+    if [ "$policy" != "${previous_policy:-}" ]; then previous=; fi
+    previous_policy=$policy
+    current=$(candidate) || { previous=; return; }
+    stamp=${current%%-*}; sender=${current#*-}
+    if [ -n "$current" ] && [ "$current" = "$previous" ] && fresh "$stamp" && [ ! -d "$state/$current" ]; then
+        # The SMS may have become visible while the SIM was being read.
+        last_inbox=$(inbox) || { previous=; return; }
+        visible "$last_inbox" "$stamp"; rc=$?
+        if [ "$rc" = 1 ] && fresh "$stamp" && policy_current && mkdir "$state/$current" 2>/dev/null; then
+            logger -t sms-watch "Trusted reboot SMS missing from NDMS twice; cycling $iface"
+            cycle_modem || logger -t sms-watch "Modem cycle request failed"
+        fi
+    fi
+    previous=$current
+}
+case "${1:-}" in
+    event) load_policy || exit 1; sender=$4; case ",$senders," in *",$sender,"*) ;; *) exit 1;; esac; event_time "$2" "$3";;
+    scan) load_policy && candidate;;
+    run) mkdir -p "$state" || exit 1
+         previous=
+         while :; do step; sleep 60; done;;
+    library) :;;
+    *) exit 2;;
+esac

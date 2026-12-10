@@ -1,0 +1,5 @@
+671cd933da1bcbd14d16091a413d801eedc1c602846e12511a2aa39f8221aaa2  router/opt/etc/init.d/S97sms-watch
+785b1ffb499ae47067f7d9ca41653e384742ae95c899650286212c55934c028f  router/opt/etc/init.d/S99sms-boot
+384f0ab42e4bc562d10f56ee3eab42b84488587860fff6411de7c7f635350d11  router/opt/etc/ndm/sms.d/00-trusted-reboot.sh
+ca2c3c6c7cc610054b6ffd729d8a3679d8794b8026acc1bfb9f1fa84c85b23e6  router/opt/libexec/sms-reboot/pdu.awk
+6af2ef20a0aa4dd8ba22df64a3579029b177c428a252a5ad45681327d29cf45c  router/opt/libexec/sms-reboot/watch

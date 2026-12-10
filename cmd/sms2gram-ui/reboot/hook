@@ -1,0 +1,50 @@
+#!/bin/sh
+# NDMS calls this hook for each incoming SMS on the modem.
+base=/opt/libexec/sms2gram-ui/reboot
+. "$base/policy.sh"
+load_policy || exit 0
+[ "${interface_id:-}" = "$iface" ] && [ -n "${message_id:-}" ] || exit 0
+
+rci() {
+    /opt/bin/curl -fsS --max-time 8 --header 'Content-Type: application/json' \
+        --data-binary "$1" http://127.0.0.1:79/rci/
+}
+
+# Read only the message that raised the event.
+request=$(/opt/bin/jq -nc --arg iface "$interface_id" --arg id "$message_id" \
+    '{sms:{list:{interface:$iface,id:$id}}}') || exit 1
+message=$(rci "$request") || exit 1
+sender=$(printf '%s\n' "$message" | /opt/bin/jq -er --arg id "$message_id" '.sms.list.messages[$id].from | ltrimstr("+")') || exit 0
+case "$sender" in ''|*[!0-9]*) exit 0;; esac
+case ",$senders," in *",$sender,"*) ;; *) exit 0;; esac
+printf '%s\n' "$message" | /opt/bin/jq -e --arg id "$message_id" --arg digits "$sender" --arg name "$trigger" '
+    .sms.list.messages[$id] |
+    (.from == ("+"+$digits) or .from == $digits) and
+    .text == $name and .parts == 1 and ."total-parts" == 1
+' >/dev/null || exit 0
+
+display=$(printf '%s\n' "$message" | /opt/bin/jq -er --arg id "$message_id" '.sms.list.messages[$id].timestamp') || exit 0
+stamp=$("$base/watch" event "$message_id" "$display" "$sender") || {
+    logger -t sms-reboot "Ignored expired or unverifiable reboot SMS on $interface_id"
+    exit 0
+}
+
+# Recheck the slot and the policy after the modem read.
+again=$(rci "$request") || exit 1
+original=$(printf '%s' "$message" | /opt/bin/jq -cS --arg id "$message_id" '.sms.list.messages[$id]') || exit 1
+current=$(printf '%s' "$again" | /opt/bin/jq -cS --arg id "$message_id" '.sms.list.messages[$id]') || exit 1
+[ "$original" = "$current" ] && policy_current || exit 0
+
+# Consume this one command before restarting to avoid replaying it on startup.
+request=$(/opt/bin/jq -nc --arg iface "$interface_id" --arg id "$message_id" \
+    '{sms:{delete:[{interface:$iface,id:$id}]}}') || exit 1
+reply=$(rci "$request") || exit 1
+printf '%s\n' "$reply" | /opt/bin/jq -e '
+    type == "object" and (.sms | type) == "object" and
+    ([.. | objects | select(.status? == "error")] | length == 0)
+' >/dev/null || exit 1
+now=$(/opt/bin/date +%s) || exit 1
+[ "$now" -ge "$stamp" ] && [ "$((now-stamp))" -le 600 ] || exit 0
+policy_current || exit 0
+logger -t sms-reboot "Accepted reboot command on $interface_id"
+rci '{"system":{"reboot":{}}}' >/dev/null

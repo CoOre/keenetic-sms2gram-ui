@@ -1,0 +1,81 @@
+#!/bin/sh
+# rc.unslung may source this file. Keep service variables and exits local.
+(
+PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin
+export PATH
+bin=/opt/bin/sms2gram-ui
+pidfile=/opt/var/run/sms2gram-ui.pid
+log=/opt/var/log/sms2gram-ui.log
+dir=/opt/etc/sms2gram-ui
+running() {
+ [ -s "$pidfile" ] && read -r pid <"$pidfile" || return 1
+ case "$pid" in ''|*[!0-9]*) return 1;; esac
+ [ "/proc/$pid/exe" -ef "$bin" ]
+}
+address() {
+ if [ -f "$dir/listen" ]; then
+  value=$(cat "$dir/listen") || return 1
+  case "$value" in
+   http://*|https://*) printf '%s\n' "$value";;
+   *://*|'') return 1;;
+   *) printf 'http://%s\n' "$value";;
+  esac
+  return
+ fi
+ ip=$(curl -fsS --noproxy '*' -m 5 http://127.0.0.1:79/rci/show/interface/Bridge0 | jq -er .address) || return 1
+ printf 'http://%s:9444\n' "$ip"
+}
+start() {
+ running && return 0
+ listen=$(address) || return 1
+ mkdir -p /opt/var/run /opt/var/log || return 1
+ if [ -f "$log" ] && [ "$(wc -c <"$log")" -gt 1048576 ]; then mv "$log" "$log.1"; fi
+ "$bin" --listen "$listen" </dev/null >>"$log" 2>&1 &
+ echo $! >"$pidfile"
+}
+stop() {
+ running || return 0
+ kill "$pid" || return 1
+ i=0
+ while running; do i=$((i+1)); [ "$i" -le 10 ] || return 1; sleep 1; done
+ rm -f "$pidfile"
+}
+healthy() {
+ expected=$1
+ listen=$(address) || return 1
+ set --
+ case "$listen" in https://*) set -- --cacert "$dir/tls/cert.pem";; esac
+ i=0
+ while [ "$i" -lt 12 ]; do
+  if running && got=$(curl -fsS -m 2 --noproxy '*' "$@" "$listen/healthz" 2>/dev/null) && [ "$got" = "$expected" ]; then return 0; fi
+  i=$((i+1)); sleep 1
+ done
+ return 1
+}
+case "${1:-}" in
+ address) address;;
+ start) start;;
+ stop|kill) stop;;
+ status|check) running;;
+ health) healthy "$2";;
+ restart) stop && start;;
+ apply)
+  lock=/tmp/sms2gram-ui.update
+  trap 'rmdir "$lock" 2>/dev/null || true' EXIT
+  sleep 1
+  backup="$bin.previous.$$"
+  [ -x "$bin.next" ] && ln "$bin" "$backup" || exit 1
+  service=/opt/etc/init.d/S99sms2gram-ui
+  # The package installer invokes the staged script. Keep the installed
+  # script available to restart the previous binary if the update fails.
+  "$service" stop || exit 1
+  if mv -f "$bin.next" "$bin" && start && healthy "$2" && { [ "$0" -ef "$service" ] || mv -f "$0" "$service"; }; then
+   mv -f "$backup" "$bin.previous"
+  else
+   stop && mv -f "$backup" "$bin" && "$service" start && "$service" health "$("$bin" --version | cut -d' ' -f1)" || exit 1
+   logger -t sms2gram-ui "Update failed, previous build restored"
+   exit 1
+  fi;;
+ *) exit 2;;
+esac
+)

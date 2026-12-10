@@ -1,0 +1,7 @@
+/dist/
+/web/dist/
+/web/node_modules/
+.env
+
+# Private device snapshot. Reference checksums stay in SHA256SUMS.
+/router/
